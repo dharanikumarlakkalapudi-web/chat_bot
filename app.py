@@ -39,7 +39,10 @@ GREETINGS = {
 st.set_page_config(page_title=f"{CLINIC} Assistant", page_icon="🩺", layout="centered")
 st.markdown(
     """<style>
-    .stAppDeployButton, [data-testid="stAppDeployButton"], #MainMenu, footer { display: none !important; }
+    .stAppDeployButton, [data-testid="stAppDeployButton"],
+    [data-testid="stToolbar"], [data-testid="stToolbarActions"],
+    [data-testid="stDecoration"], #MainMenu, footer,
+    [class*="viewerBadge"], [class*="profileContainer"] { display: none !important; }
     </style>""",
     unsafe_allow_html=True,
 )
