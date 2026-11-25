@@ -1,0 +1,4 @@
+.env
+.streamlit/secrets.toml
+clinic_bot.db
+__pycache__/
