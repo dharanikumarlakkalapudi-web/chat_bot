@@ -23,8 +23,10 @@ def send_lead(lead):
     token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
     chat_id = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
     if not token or not chat_id:
+        print("[notify.py] skipped: missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID", flush=True)
         return False
     if not _TOKEN_RE.fullmatch(token) or not _CHAT_ID_RE.fullmatch(chat_id):
+        print("[notify.py] skipped: invalid TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID format", flush=True)
         return False
     text = (
         "New lead\n"
@@ -42,6 +44,10 @@ def send_lead(lead):
             verify=True,
             follow_redirects=False,
         )
-        return resp.status_code == 200
-    except Exception:
+        if resp.status_code != 200:
+            print(f"[notify.py] Telegram API error: HTTP {resp.status_code}", flush=True)
+            return False
+        return True
+    except Exception as exc:
+        print(f"[notify.py] Telegram send failed: {type(exc).__name__}", flush=True)
         return False  # never let a notification failure break the booking

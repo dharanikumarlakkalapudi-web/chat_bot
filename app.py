@@ -14,8 +14,8 @@ import streamlit as st
 # because bot.py reads them at import time.
 try:
     for _k, _v in st.secrets.items():
-        if isinstance(_v, str):
-            os.environ.setdefault(_k, _v)
+        if isinstance(_v, (str, int)) and not isinstance(_v, bool):
+            os.environ.setdefault(_k, str(_v))
 except Exception:
     pass  # no secrets file: fall back to .env (loaded by bot.py)
 
