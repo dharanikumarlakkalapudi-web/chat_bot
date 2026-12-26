@@ -1,4 +1,8 @@
 .env
 .streamlit/secrets.toml
 clinic_bot.db
+*.db-wal
+*.db-shm
 __pycache__/
+semgrep-reports/
+zap-reports/

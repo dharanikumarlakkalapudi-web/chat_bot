@@ -22,7 +22,8 @@ def run():
         db.DB_PATH = os.path.join(tmp, "ui.db")
         real = bot.client
 
-        at = AppTest.from_file("app.py", default_timeout=20).run()
+        app_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py")
+        at = AppTest.from_file(app_path, default_timeout=20).run()
         results.append(("loads_without_error", not at.exception, at.exception))
         results.append(("greeting_shown", "CarePoint" in msgs(at)[0][1], msgs(at)))
 
@@ -50,6 +51,33 @@ def run():
         at.session_state.user_count = 30
         at.run()
         results.append(("message_cap_disables_input", at.chat_input[0].disabled, ""))
+
+        # starter button submits via single handler & disappears after first message
+        bot.client = _fake_client(["Mon-Sat 9 AM to 1:30 PM."])
+        at2 = AppTest.from_file(app_path, default_timeout=20).run()
+        starter_btn = next(b for b in at2.button if b.label == "Clinic timings")
+        starter_btn.click().run()
+        m2 = msgs(at2)
+        results.append(("starter_submits_and_replies",
+                        m2[-1] == ("assistant", "Mon-Sat 9 AM to 1:30 PM.") and m2[-2][0] == "user", m2))
+        results.append(("starters_hidden_after_first_msg",
+                        not any(b.label == "Clinic timings" for b in at2.button), ""))
+
+        # persistent admin lockout across sessions
+        for _ in range(5):
+            db.record_admin_failure(max_attempts=5, lockout_seconds=60)
+        results.append(("persistent_admin_lockout", db.check_admin_lockout() > 0, ""))
+        db.reset_admin_failures()
+        results.append(("admin_lockout_reset", db.check_admin_lockout() == 0, ""))
+
+        # PII redaction preserves Indian mobile numbers and redacts cards/Aadhaar/PAN
+        redacted = bot.redact_sensitive("Phone +91 98765-43210 card 4111-1111-1111-1111 id 2345 6789 0123 ABCDE1234F")
+        results.append(("pii_redaction_safe",
+                        "+91 98765-43210" in redacted
+                        and "4111-1111-1111-1111" not in redacted
+                        and "2345 6789 0123" not in redacted
+                        and "ABCDE1234F" not in redacted, redacted))
+
         bot.client = real
 
     ok = True

@@ -7,6 +7,7 @@ Run:    python bot.py
 import json
 import os
 import re
+import urllib.parse
 import uuid
 from datetime import timedelta
 
@@ -16,9 +17,11 @@ import clinic_rules as rules
 import db
 import notify
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(os.path.join(BASE_DIR, ".env"))
 except ImportError:
     pass
 
@@ -28,9 +31,21 @@ FALLBACK_MODELS = [
     for m in os.getenv("FALLBACK_MODELS", "openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3.8-27b").split(",")
     if m.strip()
 ]
+def _safe_base_url():
+    raw = (os.getenv("BASE_URL") or "https://api.groq.com/openai/v1").strip()
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme == "https" or (
+        parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1"}
+    ):
+        return raw
+    raise ValueError("BASE_URL must use https:// (or localhost for local development)")
+
+
 client = OpenAI(
     api_key=os.getenv("GROQ_API_KEY"),
-    base_url=os.getenv("BASE_URL", "https://api.groq.com/openai/v1"),
+    base_url=_safe_base_url(),
+    timeout=30.0,
+    max_retries=1,
 )
 
 
@@ -50,9 +65,9 @@ def _create_completion(messages):
             last_err = exc
     raise last_err
 
-with open("prompt.txt", encoding="utf-8") as f:
+with open(os.path.join(BASE_DIR, "prompt.txt"), encoding="utf-8") as f:
     SYSTEM_PROMPT = f.read()
-with open("faqs.md", encoding="utf-8") as f:
+with open(os.path.join(BASE_DIR, "faqs.md"), encoding="utf-8") as f:
     SYSTEM_PROMPT += "\n" + f.read()
 
 TOOLS = [{
@@ -86,16 +101,31 @@ _VAGUE_REASONS = {
     "book an appointment", "not specified", "unspecified", "tbd", "none",
     "n/a", "unknown", "pending", "not provided", "general",
 }
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){15}\d(?!\d)")
+_AADHAAR_RE = re.compile(r"(?<!\d)(?!91[6-9]\d{9})\d{4}[ -]\d{4}[ -]\d{4}(?!\d)")
+_PAN_RE = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
+MAX_HISTORY_MESSAGES = 24
+MAX_USER_INPUT_CHARS = 1000
+
+
+def redact_sensitive(text):
+    """Strip control chars and redact payment cards, Aadhaar, and PAN numbers."""
+    cleaned = _CTRL_RE.sub("", str(text or ""))
+    cleaned = _CARD_RE.sub("[REDACTED-CARD]", cleaned)
+    cleaned = _AADHAAR_RE.sub("[REDACTED-ID]", cleaned)
+    cleaned = _PAN_RE.sub("[REDACTED-ID]", cleaned)
+    return cleaned
 
 
 def run_tool(name, args, session_id="", last_assistant=None, user_text="", now=None):
     """Validate everything in code. The model can ask; only this function can save."""
     if name != "save_lead":
         return "Unknown tool."
-    n = str(args.get("name", "")).strip()
+    n = re.sub(r"\s+", " ", _CTRL_RE.sub("", str(args.get("name", "")))).strip()[:100]
     phone = re.sub(r"[\s\-+]", "", str(args.get("phone", "")))
     phone = phone[-10:] if phone.startswith("91") and len(phone) == 12 else phone
-    reason = str(args.get("reason", "")).strip()
+    reason = re.sub(r"\s+", " ", redact_sensitive(args.get("reason", ""))).strip()[:300]
     specialty = str(args.get("specialty", "none")).strip().lower()
     if specialty not in rules.SPECIALTIES:
         specialty = "none"
@@ -160,10 +190,11 @@ def choose_language():
 
 def chat(history, user_text, session_id, language_instruction=""):
     """Takes the conversation history, returns the assistant's reply."""
+    user_text = _CTRL_RE.sub("", str(user_text or "")).strip()[:MAX_USER_INPUT_CHARS]
     last_assistant = next((m["content"] for m in reversed(history)
                            if m.get("role") == "assistant" and m.get("content")), None)
     history.append({"role": "user", "content": user_text})
-    db.log_message(session_id, "user", user_text)
+    db.log_message(session_id, "user", redact_sensitive(user_text))
 
     now_dt = rules.now_ist()
     now = now_dt.strftime("%A, %d %b %Y, %I:%M %p")
@@ -185,7 +216,10 @@ def chat(history, user_text, session_id, language_instruction=""):
 
     saved = False
     for _ in range(5):  # allow a few tool-call rounds and one empty-reply retry
-        resp = _create_completion([{"role": "system", "content": system_prompt}] + history)
+        recent_history = history[-MAX_HISTORY_MESSAGES:]
+        while recent_history and recent_history[0].get("role") == "tool":
+            recent_history = recent_history[1:]
+        resp = _create_completion([{"role": "system", "content": system_prompt}] + recent_history)
         msg = resp.choices[0].message
         if not msg.tool_calls:
             reply = (msg.content or "").strip()
