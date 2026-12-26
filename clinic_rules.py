@@ -90,3 +90,31 @@ def is_affirmative(text):
 def readback_ok(last_assistant, phone):
     """True only if the bot's previous message actually showed this phone number."""
     return bool(last_assistant) and phone in re.sub(r"\D", "", last_assistant)
+
+
+_RESCHEDULE_RE = re.compile(
+    r"\b("
+    r"reschedul\w*|re-schedul\w*|resehdul\w*|resedul\w*|"
+    r"postpon\w*|prepon\w*|shift\w*|rebook\w*|"
+    r"(?:change|move|update)\s+(?:my\s+|the\s+)?(?:appointment|booking|slot|time|date)|"
+    r"instead\s+of|badal\w*"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SECOND_APPT_RE = re.compile(
+    r"\b("
+    r"(?:second|2nd|another|additional|extra|separate|one\s+more)\s+(?:appointment|booking|slot|visit)|"
+    r"second\s+one|both\s+appointments|keep\s+both|new\s+one\s+as\s+well|"
+    r"ek\s+aur|doosra|dusra"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_reschedule_intent(text):
+    return bool(_RESCHEDULE_RE.search(text or ""))
+
+
+def is_second_appointment_intent(text):
+    return bool(_SECOND_APPT_RE.search(text or ""))

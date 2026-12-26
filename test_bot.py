@@ -159,21 +159,55 @@ def run_unit_tests():
                            all(rules.is_affirmative(x) for x in ["yes", "Yes, that is correct. Please book it.", "हाँ", "ಸರಿ", "haan ji"])
                            and not any(rules.is_affirmative(x) for x in ["", "no", "yes but change the time", "what is the fee"]), ""))
 
+            # --- repeat-booking & reschedule rules ---
+            repeat_slot = lead(preferred_datetime="2026-11-27 17:30")
+            res = call(repeat_slot)
+            checks.append(("repeat_phone_asks_second_or_reschedule",
+                           "NOT SAVED" in res and "second appointment" in res.lower()
+                           and "reschedule" in res.lower(), res))
+
+            # reschedule keyword in chat -> prompts readback once, then updates existing lead
+            res_prompt = bot.run_tool(
+                "save_lead", repeat_slot, "s", None, "Please reschedule to tomorrow 5:30 PM",
+                NOW, conversation_user_text="Please reschedule to tomorrow 5:30 PM"
+            )
+            checks.append(("repeat_reschedule_requires_confirm_once",
+                           "NOT SAVED" in res_prompt and "Reschedule" in res_prompt, res_prompt))
+
+            before_cnt = len(db.list_leads())
+            res_ok = bot.run_tool(
+                "save_lead", repeat_slot, "s", READBACK, "Yes",
+                NOW, conversation_user_text="Please reschedule to tomorrow 5:30 PM"
+            )
+            checks.append(("repeat_reschedule_updates_slot",
+                           res_ok.startswith("Lead saved") and len(db.list_leads()) == before_cnt
+                           and sent[-1]["reason"].startswith("[Reschedule]"), res_ok))
+
+            # second appointment keyword in chat -> saves new row after confirmation
+            second_slot = lead(preferred_datetime="2026-11-28 11:00")
+            res_second = bot.run_tool(
+                "save_lead", second_slot, "s", READBACK, "Yes",
+                NOW, conversation_user_text="I want to book a second appointment for Saturday"
+            )
+            checks.append(("repeat_second_appointment_saves",
+                           res_second.startswith("Lead saved") and len(db.list_leads()) == before_cnt + 1
+                           and sent[-1]["reason"].startswith("[Second appointment]"), res_second))
+
             # --- wiring: fake LLM through the real chat() loop ---
             d = future_weekday(3).strftime("%Y-%m-%d")
-            good = lead(preferred_datetime=f"{d} 17:30")
+            good = lead(phone="9876500001", preferred_datetime=f"{d} 17:30")
             real_client = bot.client
             try:
                 # model tries to save immediately without a read-back -> must NOT save
                 before = len(db.list_leads())
-                bot.client = _fake_client([good, "Please confirm: Dharani, 9876543210. Correct?"])
-                bot.chat([], "Book general checkup, Dharani 9876543210", "w1", "")
+                bot.client = _fake_client([good, "Please confirm: Dharani, 9876500001. Correct?"])
+                bot.chat([], "Book general checkup, Dharani 9876500001", "w1", "")
                 checks.append(("wiring_blocks_premature_save", len(db.list_leads()) == before, ""))
 
                 # read-back turn, then user says yes, then model saves
                 hist = []
-                bot.client = _fake_client(["Dharani, 9876543210, general checkup. Correct?"])
-                bot.chat(hist, "Book general checkup, Dharani 9876543210", "w2", "")
+                bot.client = _fake_client(["Dharani, 9876500001, general checkup. Correct?"])
+                bot.chat(hist, "Book general checkup, Dharani 9876500001", "w2", "")
                 bot.client = _fake_client([good, "Done, the team will call you."])
                 reply = bot.chat(hist, "Yes", "w2", "")
                 checks.append(("wiring_saves_after_yes", len(db.list_leads()) == before + 1

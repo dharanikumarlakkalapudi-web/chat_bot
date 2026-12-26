@@ -12,12 +12,25 @@ import streamlit as st
 
 # Copy Streamlit secrets into environment variables BEFORE importing bot,
 # because bot.py reads them at import time.
-try:
-    for _k, _v in st.secrets.items():
-        if isinstance(_v, (str, int)) and not isinstance(_v, bool):
-            os.environ.setdefault(_k, str(_v))
-except Exception:
-    pass  # no secrets file: fall back to .env (loaded by bot.py)
+def _load_secrets_into_env():
+    """Copy top-level and nested Streamlit secrets into os.environ."""
+    try:
+        for k, v in st.secrets.items():
+            if isinstance(v, (str, int)) and not isinstance(v, bool):
+                val = str(v).strip()
+                if val and not (os.environ.get(k) or "").strip():
+                    os.environ[k] = val
+            elif hasattr(v, "items"):
+                for sub_k, sub_v in v.items():
+                    if isinstance(sub_v, (str, int)) and not isinstance(sub_v, bool):
+                        val = str(sub_v).strip()
+                        if val and not (os.environ.get(sub_k) or "").strip():
+                            os.environ[sub_k] = val
+    except Exception:
+        pass  # no secrets file: fall back to .env (loaded by bot.py)
+
+
+_load_secrets_into_env()
 
 import bot  # noqa: E402
 import db  # noqa: E402
@@ -216,6 +229,10 @@ with st.sidebar:
                     st.caption(f"{len(rows)} lead(s)")
                 else:
                     st.info("No appointment requests yet.")
+                tg_ok = bool((os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+                             and (os.getenv("TELEGRAM_CHAT_ID") or "").strip())
+                st.caption("Telegram alerts: Connected" if tg_ok
+                           else "Telegram alerts: Not configured (add TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID in Secrets)")
                 if st.button("Log out", key="admin_logout"):
                     st.session_state.admin_authed = False
                     st.rerun()

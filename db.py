@@ -78,6 +78,25 @@ def list_leads(limit=500):
         ).fetchall()
 
 
+def get_latest_lead_by_phone(phone):
+    with _conn() as conn:
+        return conn.execute(
+            "SELECT id, name, phone, preferred_time, reason, doctor FROM leads "
+            "WHERE phone = ? ORDER BY id DESC LIMIT 1",
+            (phone,),
+        ).fetchone()
+
+
+def update_lead_slot(lead_id, name, reason, preferred_time, doctor=""):
+    with _conn() as conn:
+        conn.execute(
+            "UPDATE leads SET created_at = ?, name = ?, reason = ?, preferred_time = ?, doctor = ? "
+            "WHERE id = ?",
+            (datetime.now().isoformat(timespec="seconds"), name, reason,
+             preferred_time, doctor, int(lead_id)),
+        )
+
+
 def check_admin_lockout():
     """Return remaining lockout seconds (0 if not locked)."""
     now = time.time()

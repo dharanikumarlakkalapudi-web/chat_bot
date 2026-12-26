@@ -89,6 +89,9 @@ TOOLS = [{
                               "description": "Doctor needed for an appointment; 'none' for callbacks"},
                 "preferred_datetime": {"type": "string",
                                        "description": "Exact date and 24-hour time in IST as YYYY-MM-DD HH:MM, resolved using UPCOMING DATES (e.g. '2026-11-26 17:30')"},
+                "booking_intent": {"type": "string",
+                                   "enum": ["new", "reschedule", "second_appointment"],
+                                   "description": "Use 'reschedule' if the user wants to move/change an existing booking, 'second_appointment' if they want an additional booking, else 'new'"},
             },
             "required": ["name", "phone", "reason", "request_type", "specialty", "preferred_datetime"],
         },
@@ -118,7 +121,8 @@ def redact_sensitive(text):
     return cleaned
 
 
-def run_tool(name, args, session_id="", last_assistant=None, user_text="", now=None):
+def run_tool(name, args, session_id="", last_assistant=None, user_text="", now=None,
+             conversation_user_text=""):
     """Validate everything in code. The model can ask; only this function can save."""
     if name != "save_lead":
         return "Unknown tool."
@@ -126,10 +130,11 @@ def run_tool(name, args, session_id="", last_assistant=None, user_text="", now=N
     phone = re.sub(r"[\s\-+]", "", str(args.get("phone", "")))
     phone = phone[-10:] if phone.startswith("91") and len(phone) == 12 else phone
     reason = re.sub(r"\s+", " ", redact_sensitive(args.get("reason", ""))).strip()[:300]
+    request_type = str(args.get("request_type", "appointment")).strip().lower()
     specialty = str(args.get("specialty", "none")).strip().lower()
     if specialty not in rules.SPECIALTIES:
         specialty = "none"
-    if args.get("request_type") == "callback":
+    if request_type == "callback":
         specialty = "none"
 
     if n.startswith(("[", "<")) or n.lower() in _PLACEHOLDER_NAMES:
@@ -152,16 +157,46 @@ def run_tool(name, args, session_id="", last_assistant=None, user_text="", now=N
                 "another time. Do not say anything was saved.")
 
     when = dt.strftime("%a %d %b %Y, %I:%M %p")
-    if not (rules.readback_ok(last_assistant, phone) and rules.is_affirmative(user_text)):
-        return ("NOT SAVED. Read the details back to the user in one line "
-                f"(Name: {n}, Phone: {phone}, Time: {when}, Reason: {reason}) and wait "
-                "for their clear yes in their next message. Do not say anything was saved yet.")
     if db.lead_exists(phone, when):
         return "Already saved. Do not save again."
+
+    existing = db.get_latest_lead_by_phone(phone) if request_type == "appointment" else None
+    combined_user_text = f"{conversation_user_text} {user_text}".strip()
+    raw_intent = str(args.get("booking_intent", "new")).strip().lower()
+    resolved_intent = "new"
+    if existing:
+        if rules.is_reschedule_intent(combined_user_text) or raw_intent == "reschedule":
+            resolved_intent = "reschedule"
+        elif rules.is_second_appointment_intent(combined_user_text) or raw_intent == "second_appointment":
+            resolved_intent = "second_appointment"
+        else:
+            return (
+                f"NOT SAVED. An existing booking already exists for phone {phone} "
+                f"(Name: {existing[1]}, Time: {existing[3]}, Reason: {existing[4]}). "
+                "Ask the user whether this is a second appointment or if they want to "
+                "reschedule their existing appointment. Do not say anything was saved yet."
+            )
+
+    if not (rules.readback_ok(last_assistant, phone) and rules.is_affirmative(user_text)):
+        action_note = ""
+        if resolved_intent == "reschedule" and existing:
+            action_note = f" (Reschedule from {existing[3]} to {when})"
+        elif resolved_intent == "second_appointment":
+            action_note = " (Second appointment)"
+        return ("NOT SAVED. Read the details back to the user in one line "
+                f"(Name: {n}, Phone: {phone}, Time: {when}, Reason: {reason}){action_note} and wait "
+                "for their clear yes in their next message. Do not say anything was saved yet.")
+
     doctor = "" if specialty == "none" else rules.SPECIALTIES[specialty][0]
+    if resolved_intent == "reschedule" and existing:
+        db.update_lead_slot(existing[0], n, reason, when, doctor)
+        notify.send_lead({"name": n, "phone": phone, "preferred_time": when,
+                          "reason": f"[Reschedule] {reason}", "doctor": doctor})
+        return "Lead saved. Tell the user their appointment request has been rescheduled and the team will call to confirm."
     db.save_lead(n, phone, reason, when, doctor)
+    notify_reason = f"[Second appointment] {reason}" if resolved_intent == "second_appointment" else reason
     notify.send_lead({"name": n, "phone": phone, "preferred_time": when,
-                      "reason": reason, "doctor": doctor})
+                      "reason": notify_reason, "doctor": doctor})
     return "Lead saved. Tell the user the team will call to confirm the slot."
 
 
@@ -238,12 +273,18 @@ def chat(history, user_text, session_id, language_instruction=""):
                              "arguments": t.function.arguments},
             } for t in msg.tool_calls],
         })
+        conversation_user_text = " ".join(
+            m.get("content", "") for m in history if m.get("role") == "user"
+        )
         for t in msg.tool_calls:
             try:
                 args = json.loads(t.function.arguments or "{}")
             except json.JSONDecodeError:
                 args = {}
-            result = run_tool(t.function.name, args, session_id, last_assistant, user_text)
+            result = run_tool(
+                t.function.name, args, session_id, last_assistant, user_text,
+                conversation_user_text=conversation_user_text,
+            )
             saved = saved or result.startswith("Lead saved")
             history.append({"role": "tool", "tool_call_id": t.id, "content": result})
 
