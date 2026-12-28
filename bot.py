@@ -7,6 +7,7 @@ Run:    python bot.py
 import json
 import os
 import re
+import time
 import urllib.parse
 import uuid
 from datetime import timedelta
@@ -51,6 +52,7 @@ client = OpenAI(
 
 def _create_completion(messages):
     """Call chat completions with automatic model failover on Groq 429 rate limits."""
+    _check_global_rate_limit()
     candidates = [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]
     last_err = None
     for model in candidates:
@@ -104,16 +106,26 @@ _VAGUE_REASONS = {
     "book an appointment", "not specified", "unspecified", "tbd", "none",
     "n/a", "unknown", "pending", "not provided", "general",
 }
-_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){15}\d(?!\d)")
-_AADHAAR_RE = re.compile(r"(?<!\d)(?!91[6-9]\d{9})\d{4}[ -]\d{4}[ -]\d{4}(?!\d)")
+_AADHAAR_RE = re.compile(r"(?<!\d)(?!91[6-9]\d{9})[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}(?!\d)")
 _PAN_RE = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_DANGEROUS_URI_RE = re.compile(r"(?i)\b(?:javascript|data|vbscript):")
+_PROMPT_LEAK_MARKERS = (
+    "RULES (never break these",
+    "CURRENT DATE AND TIME:",
+    "UPCOMING DATES:",
+    "SELECTED LANGUAGE:",
+)
+_GLOBAL_CALL_TIMES = []
+MAX_GLOBAL_CALLS_PER_MINUTE = 60
 MAX_HISTORY_MESSAGES = 24
 MAX_USER_INPUT_CHARS = 1000
 
 
 def redact_sensitive(text):
-    """Strip control chars and redact payment cards, Aadhaar, and PAN numbers."""
+    """Strip control/bidi chars and redact payment cards, Aadhaar, and PAN numbers."""
     cleaned = _CTRL_RE.sub("", str(text or ""))
     cleaned = _CARD_RE.sub("[REDACTED-CARD]", cleaned)
     cleaned = _AADHAAR_RE.sub("[REDACTED-ID]", cleaned)
@@ -121,15 +133,46 @@ def redact_sensitive(text):
     return cleaned
 
 
+def sanitize_reply(text):
+    """Prevent markdown image exfiltration, dangerous URIs, and system-prompt leaks."""
+    cleaned = _CTRL_RE.sub("", str(text or "")).strip()
+    if any(marker in cleaned for marker in _PROMPT_LEAK_MARKERS):
+        return "I can only help with CarePoint Family Clinic questions and appointment requests."
+    cleaned = _MD_IMAGE_RE.sub("", cleaned)
+    cleaned = _DANGEROUS_URI_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _check_global_rate_limit():
+    """Process-wide sliding-window cap to protect upstream LLM quota across sessions."""
+    now = time.monotonic()
+    _GLOBAL_CALL_TIMES[:] = [t for t in _GLOBAL_CALL_TIMES if now - t < 60.0]
+    if len(_GLOBAL_CALL_TIMES) >= MAX_GLOBAL_CALLS_PER_MINUTE:
+        raise RuntimeError("Global rate limit exceeded")
+    _GLOBAL_CALL_TIMES.append(now)
+
+
 def run_tool(name, args, session_id="", last_assistant=None, user_text="", now=None,
              conversation_user_text=""):
     """Validate everything in code. The model can ask; only this function can save."""
-    if name != "save_lead":
+    if name != "save_lead" or not isinstance(args, dict):
         return "Unknown tool."
-    n = re.sub(r"\s+", " ", _CTRL_RE.sub("", str(args.get("name", "")))).strip()[:100]
+    raw_name = _CTRL_RE.sub("", str(args.get("name", ""))).strip()
+    if raw_name.startswith(("[", "<")) or raw_name.lower() in _PLACEHOLDER_NAMES:
+        n = ""
+    else:
+        n = re.sub(r"[<>]", "", raw_name)
+        n = re.sub(r"\s+", " ", n).strip()[:100]
+        if sum(ch.isalpha() for ch in n) < 2:
+            n = ""
     phone = re.sub(r"[\s\-+]", "", str(args.get("phone", "")))
     phone = phone[-10:] if phone.startswith("91") and len(phone) == 12 else phone
-    reason = re.sub(r"\s+", " ", redact_sensitive(args.get("reason", ""))).strip()[:300]
+    raw_reason = redact_sensitive(args.get("reason", "")).strip()
+    if raw_reason.startswith(("[", "<")) or raw_reason.lower() in _VAGUE_REASONS:
+        reason = ""
+    else:
+        reason = re.sub(r"[<>]", "", raw_reason)
+        reason = re.sub(r"\s+", " ", reason).strip()[:300]
     request_type = str(args.get("request_type", "appointment")).strip().lower()
     specialty = str(args.get("specialty", "none")).strip().lower()
     if specialty not in rules.SPECIALTIES:
@@ -137,10 +180,6 @@ def run_tool(name, args, session_id="", last_assistant=None, user_text="", now=N
     if request_type == "callback":
         specialty = "none"
 
-    if n.startswith(("[", "<")) or n.lower() in _PLACEHOLDER_NAMES:
-        n = ""
-    if reason.startswith(("[", "<")) or reason.lower() in _VAGUE_REASONS:
-        reason = ""
     dt = rules.parse_slot(args.get("preferred_datetime", ""))
 
     missing = [k for k, ok in {"name": n, "reason": reason,
@@ -171,8 +210,8 @@ def run_tool(name, args, session_id="", last_assistant=None, user_text="", now=N
             resolved_intent = "second_appointment"
         else:
             return (
-                f"NOT SAVED. An existing booking already exists for phone {phone} "
-                f"(Name: {existing[1]}, Time: {existing[3]}, Reason: {existing[4]}). "
+                "NOT SAVED. An existing booking is already on file for that phone number. "
+                "Do not reveal or guess details of any prior booking. "
                 "Ask the user whether this is a second appointment or if they want to "
                 "reschedule their existing appointment. Do not say anything was saved yet."
             )
@@ -180,7 +219,7 @@ def run_tool(name, args, session_id="", last_assistant=None, user_text="", now=N
     if not (rules.readback_ok(last_assistant, phone) and rules.is_affirmative(user_text)):
         action_note = ""
         if resolved_intent == "reschedule" and existing:
-            action_note = f" (Reschedule from {existing[3]} to {when})"
+            action_note = " (Reschedule request)"
         elif resolved_intent == "second_appointment":
             action_note = " (Second appointment)"
         return ("NOT SAVED. Read the details back to the user in one line "
@@ -189,7 +228,13 @@ def run_tool(name, args, session_id="", last_assistant=None, user_text="", now=N
 
     doctor = "" if specialty == "none" else rules.SPECIALTIES[specialty][0]
     if resolved_intent == "reschedule" and existing:
-        db.update_lead_slot(existing[0], n, reason, when, doctor)
+        existing_first = (existing[1] or "").strip().split()[0].lower() if (existing[1] or "").strip() else ""
+        new_first = n.split()[0].lower() if n else ""
+        if existing_first and existing_first == new_first:
+            db.update_lead_slot(existing[0], n, reason, when, doctor)
+        else:
+            # Name differs: never overwrite another patient's booking; record as a reschedule request for staff verification
+            db.save_lead(n, phone, f"[Reschedule] {reason}", when, doctor)
         notify.send_lead({"name": n, "phone": phone, "preferred_time": when,
                           "reason": f"[Reschedule] {reason}", "doctor": doctor})
         return "Lead saved. Tell the user their appointment request has been rescheduled and the team will call to confirm."
@@ -225,11 +270,11 @@ def choose_language():
 
 def chat(history, user_text, session_id, language_instruction=""):
     """Takes the conversation history, returns the assistant's reply."""
-    user_text = _CTRL_RE.sub("", str(user_text or "")).strip()[:MAX_USER_INPUT_CHARS]
+    user_text = redact_sensitive(user_text).strip()[:MAX_USER_INPUT_CHARS]
     last_assistant = next((m["content"] for m in reversed(history)
                            if m.get("role") == "assistant" and m.get("content")), None)
     history.append({"role": "user", "content": user_text})
-    db.log_message(session_id, "user", redact_sensitive(user_text))
+    db.log_message(session_id, "user", user_text)
 
     now_dt = rules.now_ist()
     now = now_dt.strftime("%A, %d %b %Y, %I:%M %p")
@@ -257,11 +302,11 @@ def chat(history, user_text, session_id, language_instruction=""):
         resp = _create_completion([{"role": "system", "content": system_prompt}] + recent_history)
         msg = resp.choices[0].message
         if not msg.tool_calls:
-            reply = (msg.content or "").strip()
+            reply = sanitize_reply(msg.content or "")
             if not reply:
                 continue  # model returned nothing: ask again instead of showing a blank
             history.append({"role": "assistant", "content": reply})
-            db.log_message(session_id, "assistant", reply)
+            db.log_message(session_id, "assistant", redact_sensitive(reply))
             return reply
 
         history.append({
@@ -279,6 +324,8 @@ def chat(history, user_text, session_id, language_instruction=""):
         for t in msg.tool_calls:
             try:
                 args = json.loads(t.function.arguments or "{}")
+                if not isinstance(args, dict):
+                    args = {}
             except json.JSONDecodeError:
                 args = {}
             result = run_tool(

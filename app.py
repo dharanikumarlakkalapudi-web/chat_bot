@@ -12,17 +12,28 @@ import streamlit as st
 
 # Copy Streamlit secrets into environment variables BEFORE importing bot,
 # because bot.py reads them at import time.
+_ALLOWED_SECRETS = {
+    "GROQ_API_KEY",
+    "BASE_URL",
+    "MODEL_NAME",
+    "FALLBACK_MODELS",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
+    "ADMIN_PASSWORD",
+}
+
+
 def _load_secrets_into_env():
-    """Copy top-level and nested Streamlit secrets into os.environ."""
+    """Copy allowlisted top-level and nested Streamlit secrets into os.environ."""
     try:
         for k, v in st.secrets.items():
-            if isinstance(v, (str, int)) and not isinstance(v, bool):
+            if k in _ALLOWED_SECRETS and isinstance(v, (str, int)) and not isinstance(v, bool):
                 val = str(v).strip()
                 if val and not (os.environ.get(k) or "").strip():
                     os.environ[k] = val
             elif hasattr(v, "items"):
                 for sub_k, sub_v in v.items():
-                    if isinstance(sub_v, (str, int)) and not isinstance(sub_v, bool):
+                    if sub_k in _ALLOWED_SECRETS and isinstance(sub_v, (str, int)) and not isinstance(sub_v, bool):
                         val = str(sub_v).strip()
                         if val and not (os.environ.get(sub_k) or "").strip():
                             os.environ[sub_k] = val
@@ -63,7 +74,8 @@ _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 def _safe_cell(value):
     """Neutralize CSV/spreadsheet formula injection in exported lead rows."""
     text = str(value or "")
-    if text and text[0] in _FORMULA_PREFIXES:
+    stripped = text.lstrip(" \t\r\n")
+    if (stripped and stripped[0] in ("=", "+", "-", "@")) or (text and text[0] in ("\t", "\r", "\n")):
         return "'" + text
     return text
 
@@ -191,8 +203,10 @@ if "session_id" not in st.session_state:
     st.session_state.history = []   # what the model sees
     st.session_state.shown = []     # what the visitor sees (includes greeting)
     st.session_state.user_count = 0
-    st.session_state.msg_times = []
     st.session_state.pending_prompt = None
+if "msg_times" not in st.session_state:
+    st.session_state.msg_times = []
+if "admin_authed" not in st.session_state:
     st.session_state.admin_authed = False
 
 # ---------- sidebar (secondary info & staff access) ----------
@@ -205,7 +219,7 @@ with st.sidebar:
     st.caption("Dr. Karthik Menon — Pediatrician (₹600)")
     st.caption("Dr. Priya Sharma — Gynecologist (₹700)")
 
-    admin_pw = os.getenv("ADMIN_PASSWORD")
+    admin_pw = (os.getenv("ADMIN_PASSWORD") or "").strip()
     if admin_pw:
         st.divider()
         with st.expander("Clinic staff"):
